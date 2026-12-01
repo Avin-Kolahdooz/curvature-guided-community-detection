@@ -1,74 +1,114 @@
-# Geometry-Enhanced Community Detection on Facebook Ego Network  
-*LRC, ORC, and Hybrid LRC+ORC Curvature Models*
+# Curvature-Guided Community Detection
 
----
+This repository explores whether curvature-based graph sparsification can
+improve the trade-off between community-detection accuracy and runtime. It
+includes experiments on four [SNAP](https://snap.stanford.edu/data/) datasets
+(Amazon, DBLP, Facebook, and YouTube) and synthetic stochastic block model
+(SBM) graphs.
 
-## Overview
+The experiments compare unpruned baselines with:
 
-This repository contains a full pipeline for curvature-based community detection on the **SNAP Facebook Ego Network**.  
-The project evaluates and compares three methods:
+- **LRC-only:** compute lower Ricci curvature and prune low-curvature edges.
+- **ORC-only:** apply Ollivier-Ricci curvature and Ricci flow before pruning.
+- **Hybrid LRC + ORC:** prune with LRC first, then apply ORC and Ricci flow to
+  the reduced graph before further pruning.
 
-1. **LRC-Only**  
-   Lower Ricci Curvature is computed for every edge, low-curvature edges are pruned, and Louvain is applied.
+The notebooks use Louvain and, in baseline comparisons, Leiden clustering.
+Adjusted Rand index (ARI) and normalized mutual information (NMI) compare
+detected communities with benchmark labels. Results depend on the dataset,
+selected subgraph, parameters, seeds, and runtime environment; the hybrid
+method is not guaranteed to be faster or more accurate in every experiment.
 
-2. **ORC-Only**  
-   Ollivier–Ricci Curvature + Ricci Flow is applied to the full graph, followed by curvature-based pruning.
+## Quick start
 
-3. **Hybrid LRC + ORC (Proposed Method)**  
-   First sparsify using LRC → then run ORC/Ricci Flow only on the reduced graph.  
-   This hybrid strategy aims to:
-   - reduce ORC runtime  
-   - increase accuracy relative to LRC-only  
-   - remain faster than full ORC  
+From the repository root, create and activate the Conda environment:
 
-Ground-truth labels come from `0.circles`, enabling precise ARI/NMI evaluation.
+```bash
+conda env create -f environment.yml
+conda activate community_detection_environment
+python -m ipykernel install --user --name community_detection_environment --display-name "Python (community_detection_environment)"
+jupyter notebook
+```
 
----
+Open a notebook, select the **Python (community_detection_environment)**
+kernel, and run its cells in order. The environment specifies Python 3.11 and
+the required dependencies. Start the kernel from the repository root or one of
+its subdirectories: notebooks locate the root by searching the kernel's
+working directory and its parents.
 
-## Shared utility
+The real-data notebooks need internet access when their SNAP files are
+missing. ORC and Ricci flow can be expensive; review the notebook's settings,
+including process counts, timeouts, and optional experiment flags, before
+running a full sweep. The Facebook setup cell checks for the shared helper
+files; it does not require a separate ZIP setup.
 
-The canonical implementation is `src/community_detection_utils.py`. From the
-repository root, use `from src import community_detection_utils as cdu`; the
-notebooks add `src` to their import path. The old root-level module has been
-removed.
+## Notebooks and code
 
-## Heatmap runtime
+| Notebook | Experiment |
+| --- | --- |
+| [Amazon.ipynb](Amazon.ipynb) | SNAP Amazon product co-purchasing communities |
+| [DBLP.ipynb](DBLP.ipynb) | SNAP DBLP collaboration communities |
+| [Facebook.ipynb](Facebook.ipynb) | SNAP Facebook ego-network circles |
+| [Youtube.ipynb](Youtube.ipynb) | SNAP YouTube communities |
+| [Synthetic_Module_Verification.ipynb](Synthetic_Module_Verification.ipynb) | Generated SBM graphs with known communities; no dataset download |
 
-The shared Amazon/DBLP heatmap and the isolated YouTube heatmap reuse one ORC
-flow per LRC pruning level across positive ORC thresholds. A zero ORC
-threshold still skips flow. Each cell reports the full preprocessing time for
-its configuration, including the shared flow time; these per-cell times are
-not the wall time of the entire sweep. YouTube's reported preprocessing time
-excludes worker startup and serialization.
+[src/community_detection_utils.py](src/community_detection_utils.py) is the
+canonical shared implementation for data loading, curvature, graph
+preparation, clustering, evaluation, and plotting. From the repository root it
+can be imported with `from src import community_detection_utils as cdu`; the
+notebooks add `src` to their import path.
+[src/isolated_orc_runner.py](src/isolated_orc_runner.py) and
+[src/isolated_orc_worker.py](src/isolated_orc_worker.py) support isolated ORC
+execution used by the Facebook and YouTube experiments.
 
-The legacy combo sensitivity and real-dataset heatmap functions reuse LRC
-scores and ORC flows as well. Unlike the shared pruning heatmap, they still
-apply combo flow at zero ORC pruning, preserving their original behavior. Their
-per-cell runtime continues to report full preprocessing rather than an
-amortized share of the sweep.
+## Data, labels, and outputs
 
----
+The real-data notebooks download missing files into `data/amazon`,
+`data/dblp`, `data/facebook`, or `data/youtube` under the repository root.
+Existing files are reused; the download helper checks for their existence, not
+their completeness. Facebook also extracts its circles archive under
+`data/facebook/`. The `data/` directory is Git-ignored.
 
-## 📁 Files in This Repository
+Real-data experiments construct benchmark subgraphs and single-label ground
+truth from selected communities. In particular, Facebook loads multiple
+circle files, selects eligible circles, and assigns overlapping nodes to a
+selected circle; its labels are not taken solely from `0.circles`. Consult
+each notebook for its selection and overlap-handling settings.
 
-- **face_book_lrc,_orc,_combined_lrc_+_orc.py**  
-  Full implementation of:
-  - Data loading  
-  - LRC computation  
-  - ORC (Sinkhorn) + Ricci Flow  
-  - Sparsification  
-  - Hyperparameter sweeps  
-  - Final evaluation & comparison  
+Heatmap figures are written to dataset-specific `*_heatmaps/` directories;
+baseline and synthetic experiment outputs are written under
+`notebook_output_data/`. Amazon and DBLP output paths are relative to the
+kernel's working directory, whereas their dataset paths are anchored at the
+repository root. Other saved figures are available under [figures/](figures/).
+Generated CSV and TeX files are Git-ignored. Existing notebook outputs and
+figures may have been produced by earlier code or settings, so do not assume
+they reproduce a current run without checking their provenance.
 
-- **facebook_combined.txt**  
-  Raw Facebook edge list from SNAP (if present).
+## Runtime interpretation
 
----
-Best LRC-only:   ARI=0.059, NMI=0.259, time=0.085s
-ORC-only:        ARI=0.190, NMI=0.401, time=183.766s
-Hybrid (best):   ARI=0.087, NMI=0.288, time=120.410s
+The shared Amazon/DBLP heatmap and isolated Facebook/YouTube heatmaps reuse
+one ORC flow per LRC pruning level across positive ORC thresholds. A zero ORC
+threshold skips flow in these heatmaps. Each cell reports the full
+preprocessing time for its configuration, including its shared flow time;
+the cell times are not amortized and should not be added to estimate sweep
+wall time. Isolated-worker preprocessing excludes worker startup and
+serialization.
 
-Improvements:
-+11% NMI vs LRC-only
-+47% ARI vs LRC-only
-34% faster than ORC-only
+The legacy combo sensitivity and real-dataset heatmap functions also reuse
+LRC scores and ORC flows, but preserve their original behavior of applying
+combo flow even at zero ORC pruning. Their per-cell runtime likewise reports
+full preprocessing rather than an amortized share. Some baseline comparisons
+report preprocessing plus clustering time, so check the metric definition
+before comparing runtimes.
+
+## Tests
+
+With the Conda environment activated, run the focused unit tests from the
+repository root:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+The tests cover sweep and heatmap preparation reuse, notebook dataset paths,
+and Facebook's helper-file setup. They do not replace full notebook runs.
