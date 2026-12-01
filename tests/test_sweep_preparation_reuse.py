@@ -1,9 +1,11 @@
 import unittest
+from itertools import count
 from unittest.mock import patch
 
 import networkx as nx
+import numpy as np
 
-import community_detection_utils as cdu
+from src import community_detection_utils as cdu
 
 
 class SweepPreparationReuseTests(unittest.TestCase):
@@ -55,9 +57,11 @@ class SweepPreparationReuseTests(unittest.TestCase):
         )
         graph.add_node(10)
 
-        result = cdu.compute_LRC(graph, attribute="curvature")
+        with patch.object(graph, "neighbors", wraps=graph.neighbors) as neighbors:
+            result = cdu.compute_LRC(graph, attribute="curvature")
 
         self.assertIs(result, graph)
+        self.assertEqual(neighbors.call_count, len(graph))
         self.assertEqual(graph.number_of_nodes(), 11)
         self.assertEqual(graph.number_of_edges(), 9)
         for u, v in [(0, 1), (1, 2), (2, 0)]:
@@ -99,10 +103,10 @@ class SweepPreparationReuseTests(unittest.TestCase):
         neighbor_lookup.assert_not_called()
 
         label_cache = {}
-        expected_label = cdu.compute_label_metrics(graph, label=0)
+        expected_label = cdu.compute_label_metrics(graph, label="Mr. Hi")
         first_label = cdu.compute_label_metrics(
             graph,
-            label=0,
+            label="Mr. Hi",
             neighborhood_cache=label_cache,
         )
         self.assertEqual(first_label, expected_label)
@@ -114,15 +118,25 @@ class SweepPreparationReuseTests(unittest.TestCase):
         ) as neighbor_lookup:
             cached_label = cdu.compute_label_metrics(
                 graph,
-                label=0,
+                label="Mr. Hi",
                 neighborhood_cache=label_cache,
             )
 
         self.assertEqual(cached_label, expected_label)
         neighbor_lookup.assert_not_called()
 
+    def test_cached_metrics_preserve_cut_edges_and_unordered_node_types(self) -> None:
+        graph = nx.Graph()
+        graph.add_edges_from([(0, "x"), ("x", 2)])
+        cache = {}
+        result = cdu.compute_community_metrics(
+            graph, {2}, neighborhood_cache=cache
+        )
+        self.assertEqual(result["boundary_edges"], 1)
+        self.assertEqual(result["conductance"], nx.conductance(graph, {2}))
+
     def test_sensitivity_reuses_lrc_and_flow_across_orc_percentages(self) -> None:
-        """Check shared LRC/flow call counts, output order, and runtime totals."""
+        """Check shared LRC/flow call counts, output order, and prep-only runtime."""
         graph = self.make_graph()
 
         with (
@@ -168,7 +182,7 @@ class SweepPreparationReuseTests(unittest.TestCase):
         self.assertTrue(
             (
                 results["runtime_sec"]
-                == results["prep_time"] + results["community_time"]
+                == results["prep_time"]
             ).all()
         )
 
@@ -206,18 +220,18 @@ class SweepPreparationReuseTests(unittest.TestCase):
         self.assertTrue(
             (
                 raw_results["Runtime"]
-                == raw_results["Prep_time"] + raw_results["Community_time"]
+                == raw_results["Prep_time"]
             ).all()
         )
 
-    def test_heatmap_preserves_no_flow_zero_cutoffs(self) -> None:
-        """Check zero-ORC cells stay unflowed alongside positive cutoffs."""
+    def test_heatmap_preserves_combo_flow_at_zero_cutoffs(self) -> None:
+        """Check legacy heatmap zero cutoffs still use the combo pipeline."""
         graph = self.make_graph()
         evaluated_graphs = {}
         evaluate_prepared_graph = cdu.evaluate_prepared_graph
 
         def capture_evaluation(info, **kwargs):
-            evaluated_graphs[info["method_base"]] = info["graph"].copy()
+            evaluated_graphs[(info["pct_lrc"], info["pct_orc"])] = info["graph"].copy()
             return evaluate_prepared_graph(info, **kwargs)
 
         with (
@@ -242,23 +256,65 @@ class SweepPreparationReuseTests(unittest.TestCase):
             )
 
         self.assertEqual(run_flow.call_count, 2)
-        self.assertEqual(
-            set(raw_results["method"]),
-            {
-                "Plain Louvain",
-                "LRC-only",
-                "ORC-only",
-                "LRC→ORC combo",
-            },
-        )
-        self.assertNotIn(
-            "ricciCurvature",
-            next(iter(evaluated_graphs["Plain Louvain"].edges(data=True)))[2],
-        )
-        self.assertNotIn(
-            "ricciCurvature",
-            next(iter(evaluated_graphs["LRC-only"].edges(data=True)))[2],
-        )
+        self.assertEqual(len(raw_results), 4)
+        for key in [(0, 0), (10, 0)]:
+            self.assertIn(
+                "ricciCurvature",
+                next(iter(evaluated_graphs[key].edges(data=True)))[2],
+            )
+
+    def test_sweep_matches_standalone_combo_preparations(self) -> None:
+        graph = nx.disjoint_union(self.make_graph(), nx.path_graph(4))
+        graph_lrc = [0, 10, 100]
+        graph_orc = [0, 25, 100]
+        with patch.object(cdu, "run_orc_flow_gcc", side_effect=self.fake_orc_flow):
+            expected = {
+                (alpha, lrc, orc): cdu.prepare_combo_graph(
+                    graph, lrc, orc, alpha=alpha, iterations=1
+                )
+                for alpha in (0.3, 0.5)
+                for lrc in graph_lrc
+                for orc in graph_orc
+            }
+            results = list(cdu._combo_sweep_preparations(
+                graph, graph_lrc, graph_orc, (0.3, 0.5),
+                iterations=1, method="Sinkhorn", weight="weight"
+            ))
+        self.assertEqual(len(results), len(expected))
+        for alpha, lrc, orc, info, error in results:
+            self.assertIsNone(error)
+            reference = expected[(alpha, lrc, orc)]
+            self.assertTrue(nx.utils.graphs_equal(info["graph"], reference["graph"]))
+            for key in ("removed_lrc", "removed_orc", "cutoff_lrc"):
+                self.assertEqual(info[key], reference[key])
+            if reference["cutoff_orc"] is None:
+                self.assertIsNone(info["cutoff_orc"])
+            elif not np.isnan(reference["cutoff_orc"]):
+                self.assertEqual(info["cutoff_orc"], reference["cutoff_orc"])
+
+    def test_sweep_reports_full_shared_preparation_time(self) -> None:
+        ticks = count()
+        with (
+            patch.object(cdu.time, "perf_counter", side_effect=lambda: next(ticks)),
+            patch.object(cdu, "run_orc_flow_gcc", side_effect=self.fake_orc_flow),
+        ):
+            results = list(cdu._combo_sweep_preparations(
+                self.make_graph(), [0], [0, 50], [0.5],
+                iterations=1, method="Sinkhorn", weight="weight"
+            ))
+        self.assertEqual([result[3]["prep_time"] for result in results], [4, 4])
+
+    def test_invalid_cutoff_does_not_invalidate_other_sweep_cells(self) -> None:
+        with patch.object(
+            cdu, "run_orc_flow_gcc", side_effect=self.fake_orc_flow
+        ) as flow:
+            results = cdu.run_combo_sensitivity(
+                self.make_graph(), lrc_pcts=[0], orc_pcts=[10, 101, 20],
+                seeds=[1], verbose=False,
+            )
+        self.assertEqual(flow.call_count, 1)
+        self.assertEqual(list(results["status"]), ["ok", "failed", "ok"])
+        self.assertIn("pct must be between", results.iloc[1]["error"])
 
     def test_single_configuration_no_flow_path_is_preserved(self) -> None:
         """Check standalone preparation still honors the no-flow option."""

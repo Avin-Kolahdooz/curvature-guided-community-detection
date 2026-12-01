@@ -25,6 +25,30 @@ Ground-truth labels come from `0.circles`, enabling precise ARI/NMI evaluation.
 
 ---
 
+## Shared utility
+
+The canonical implementation is `src/community_detection_utils.py`. From the
+repository root, use `from src import community_detection_utils as cdu`; the
+notebooks add `src` to their import path. The old root-level module has been
+removed.
+
+## Heatmap runtime
+
+The shared Amazon/DBLP heatmap and the isolated YouTube heatmap reuse one ORC
+flow per LRC pruning level across positive ORC thresholds. A zero ORC
+threshold still skips flow. Each cell reports the full preprocessing time for
+its configuration, including the shared flow time; these per-cell times are
+not the wall time of the entire sweep. YouTube's reported preprocessing time
+excludes worker startup and serialization.
+
+The legacy combo sensitivity and real-dataset heatmap functions reuse LRC
+scores and ORC flows as well. Unlike the shared pruning heatmap, they still
+apply combo flow at zero ORC pruning, preserving their original behavior. Their
+per-cell runtime continues to report full preprocessing rather than an
+amortized share of the sweep.
+
+---
+
 ## 📁 Files in This Repository
 
 - **face_book_lrc,_orc,_combined_lrc_+_orc.py**  

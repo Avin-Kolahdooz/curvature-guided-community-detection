@@ -19,7 +19,10 @@ import networkx as nx
 import numpy as np
 import pandas as pd
 
-import community_detection_utils as cdu
+if __package__:
+    from . import community_detection_utils as cdu
+else:
+    import community_detection_utils as cdu
 
 
 def run_isolated_preparation(graph, *, mode, src_dir, timeout_seconds=900,

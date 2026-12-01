@@ -17,7 +17,7 @@ import urllib.request
 from collections import defaultdict
 from pathlib import Path
 from typing import (
-    Any, Dict, Hashable, Iterable, Iterator, List, Mapping,
+    Any, Dict, Hashable, Iterable, Iterator, List, Mapping, MutableMapping,
     Optional, Sequence, Set, Tuple, Union
 )
 
@@ -332,11 +332,16 @@ def compute_LRC(
     graph: nx.Graph,
     attribute: str = "LRC",
 ) -> nx.Graph:
-    """Compute Lower Ricci Curvature for every edge."""
+    """Compute LRC using neighbor sets cached for the unchanged graph topology."""
+
+    neighborhoods = {
+        node: set(graph.neighbors(node))
+        for node in graph
+    }
 
     for u, v in graph.edges():
-        neighbors_u = set(graph.neighbors(u))
-        neighbors_v = set(graph.neighbors(v))
+        neighbors_u = neighborhoods[u]
+        neighbors_v = neighborhoods[v]
 
         degree_u = len(neighbors_u)
         degree_v = len(neighbors_v)
@@ -591,6 +596,29 @@ def prepare_orc_graph(
     }
 
 
+def _prune_lrc_components(graph_lrc, lrc_pct, lrc_attribute="LRC"):
+    after_lrc, cutoff, removed = prune_by_percentile(
+        graph_lrc, attr=lrc_attribute, pct=lrc_pct
+    )
+    if after_lrc.number_of_nodes() == 0:
+        return after_lrc, cutoff, removed, None, None
+
+    components = sorted(
+        nx.connected_components(after_lrc), key=len, reverse=True
+    )
+    gcc_nodes = components[0]
+    gcc_graph = after_lrc.subgraph(gcc_nodes).copy()
+    non_gcc_nodes = set(after_lrc.nodes()) - set(gcc_nodes)
+    non_gcc_graph = after_lrc.subgraph(non_gcc_nodes).copy()
+    return after_lrc, cutoff, removed, gcc_graph, non_gcc_graph
+
+
+def _prepare_lrc_components(graph, lrc_pct, lrc_attribute="LRC"):
+    graph_lrc = graph.copy()
+    compute_LRC(graph_lrc, attribute=lrc_attribute)
+    return _prune_lrc_components(graph_lrc, lrc_pct, lrc_attribute)
+
+
 def prepare_combo_graph(
     graph: nx.Graph,
     lrc_pct: float,
@@ -619,16 +647,8 @@ def prepare_combo_graph(
         else "LRC→ORC combo (No Flow)"
     )
 
-    graph_lrc = graph.copy()
-    compute_LRC(
-        graph_lrc,
-        attribute=lrc_attribute,
-    )
-
-    after_lrc, cutoff_lrc, removed_lrc = prune_by_percentile(
-        graph_lrc,
-        attr=lrc_attribute,
-        pct=lrc_pct,
+    after_lrc, cutoff_lrc, removed_lrc, gcc_graph, non_gcc_graph = (
+        _prepare_lrc_components(graph, lrc_pct, lrc_attribute)
     )
 
     if after_lrc.number_of_nodes() == 0:
@@ -646,26 +666,6 @@ def prepare_combo_graph(
             "cutoff_lrc": cutoff_lrc,
             "cutoff_orc": np.nan,
         }
-
-    components = sorted(
-        nx.connected_components(after_lrc),
-        key=len,
-        reverse=True,
-    )
-
-    gcc_nodes = components[0]
-
-    gcc_graph = after_lrc.subgraph(
-        gcc_nodes
-    ).copy()
-
-    non_gcc_nodes = (
-        set(after_lrc.nodes()) - set(gcc_nodes)
-    )
-
-    non_gcc_graph = after_lrc.subgraph(
-        non_gcc_nodes
-    ).copy()
 
     if use_ricci_flow:
         flow_graph = run_orc_flow_gcc(
@@ -1126,10 +1126,11 @@ def label_structure_stats(
 def compute_community_metrics(
     graph: nx.Graph,
     nodes: Iterable[Node],
+    neighborhood_cache: Optional[MutableMapping[Node, Set[Node]]] = None,
     *,
     total_edges: Optional[int] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Undirected community metrics with correct cut-edge counts."""
+    """Compute metrics; reuse a cache only for one graph with unchanged topology."""
 
     community = {
         node for node in nodes if node in graph
@@ -1138,6 +1139,14 @@ def compute_community_metrics(
     if not community:
         return None
 
+    if neighborhood_cache is None:
+        neighborhood_cache = {}
+
+    def neighbors(node):
+        if node not in neighborhood_cache:
+            neighborhood_cache[node] = set(graph.neighbors(node))
+        return neighborhood_cache[node]
+
     internal_edges = 0
     boundary_edges = 0
     internal_triangles = 0
@@ -1145,7 +1154,7 @@ def compute_community_metrics(
     counted_internal = set()
 
     for u in community:
-        neighbors_u = set(graph.neighbors(u))
+        neighbors_u = neighbors(u)
 
         for v in neighbors_u:
 
@@ -1159,14 +1168,14 @@ def compute_community_metrics(
                 internal_edges += 1
 
                 internal_triangles += len(
-                    neighbors_u & set(graph.neighbors(v))
+                    neighbors_u & neighbors(v)
                 )
 
             else:
                 boundary_edges += 1
 
                 boundary_triangles += len(
-                    neighbors_u & set(graph.neighbors(v))
+                    neighbors_u & neighbors(v)
                 )
 
     volume_s = 2 * internal_edges + boundary_edges
@@ -1211,6 +1220,7 @@ def compute_label_metrics(
     graph: nx.Graph,
     label: Any,
     label_attribute: str = "label_gt",
+    neighborhood_cache: Optional[MutableMapping[Node, Set[Node]]] = None,
 ) -> Optional[Dict[str, Any]]:
 
     community = {
@@ -1222,7 +1232,7 @@ def compute_label_metrics(
         return None
 
     result = compute_community_metrics(
-        graph, community
+        graph, community, neighborhood_cache=neighborhood_cache
     )
 
     if result is None:
@@ -1286,6 +1296,96 @@ def ground_truth_partition(
 # 11. PARAMETER SENSITIVITY ANALYSIS
 # ============================================================
 
+def _combo_sweep_preparations(
+    graph, lrc_pcts, orc_pcts, alphas, *, iterations, method, weight
+):
+    """Yield combo preparations in input order, reusing topology-dependent work."""
+    if len(lrc_pcts) == 0 or len(orc_pcts) == 0 or len(alphas) == 0:
+        return
+
+    start = time.perf_counter()
+    try:
+        graph_lrc = graph.copy()
+        compute_LRC(graph_lrc)
+        lrc_error = None
+    except Exception as error:
+        graph_lrc = None
+        lrc_error = error
+    lrc_time = time.perf_counter() - start
+    lrc_stages = {}
+
+    for alpha_index, alpha in enumerate(alphas):
+        for lrc_index, lrc_pct in enumerate(lrc_pcts):
+            if lrc_error is not None:
+                stage, stage_time, stage_error = None, 0.0, lrc_error
+            else:
+                if lrc_index not in lrc_stages:
+                    start = time.perf_counter()
+                    try:
+                        stage = _prune_lrc_components(graph_lrc, lrc_pct)
+                        if stage[3] is not None:
+                            stage = (None, *stage[1:])
+                        stage_error = None
+                    except Exception as error:
+                        stage, stage_error = None, error
+                    lrc_stages[lrc_index] = (
+                        stage, time.perf_counter() - start, stage_error
+                    )
+                stage, stage_time, stage_error = lrc_stages[lrc_index]
+
+            flow_graph = None
+            flow_time = 0.0
+            if stage_error is None and stage[3] is not None:
+                start = time.perf_counter()
+                try:
+                    flow_graph = run_orc_flow_gcc(
+                        stage[3], alpha=alpha, iterations=iterations,
+                        method=method, weight=weight
+                    )
+                except Exception as error:
+                    stage_error = error
+                flow_time = time.perf_counter() - start
+
+            for orc_pct in orc_pcts:
+                if stage_error is not None:
+                    yield alpha, lrc_pct, orc_pct, None, stage_error
+                    continue
+
+                after_lrc, cutoff_lrc, removed_lrc, _, non_gcc_graph = stage
+                start = time.perf_counter()
+                try:
+                    if after_lrc is not None:
+                        final_graph = after_lrc.copy()
+                        cutoff_orc, removed_orc = np.nan, 0
+                    else:
+                        processed, cutoff_orc, removed_orc = prune_by_percentile(
+                            flow_graph, attr="ricciCurvature", pct=orc_pct
+                        )
+                        final_graph = nx.compose(processed, non_gcc_graph)
+                    prep_time = lrc_time + stage_time + flow_time + (
+                        time.perf_counter() - start
+                    )
+                    info = {
+                        "method_base": "LRC→ORC combo",
+                        "graph": final_graph,
+                        "prep_time": prep_time,
+                        "removed_lrc": removed_lrc,
+                        "removed_orc": removed_orc,
+                        "pct_lrc": lrc_pct,
+                        "pct_orc": orc_pct,
+                        "alpha": alpha,
+                        "iterations": iterations,
+                        "cutoff_lrc": cutoff_lrc,
+                        "cutoff_orc": cutoff_orc,
+                    }
+                except Exception as error:
+                    yield alpha, lrc_pct, orc_pct, None, error
+                else:
+                    yield alpha, lrc_pct, orc_pct, info, None
+            if alpha_index == len(alphas) - 1 and lrc_error is None:
+                del lrc_stages[lrc_index]
+
+
 def run_combo_sensitivity(
     graph: nx.Graph,
     lrc_pcts: Sequence[float],
@@ -1299,6 +1399,7 @@ def run_combo_sensitivity(
     label_attribute: str = "label_gt",
     verbose: bool = True,
 ) -> pd.DataFrame:
+    """Run combo sweeps with full per-configuration preprocessing times."""
 
     rows = []
 
@@ -1308,110 +1409,86 @@ def run_combo_sensitivity(
         * len(alphas)
     )
 
-    config_index = 0
+    preparations = _combo_sweep_preparations(
+        graph, lrc_pcts, orc_pcts, alphas,
+        iterations=iterations, method=method, weight=weight
+    )
+    for config_index, (alpha, lrc_pct, orc_pct, info, error) in enumerate(
+        preparations, start=1
+    ):
+        if verbose:
+            print(
+                f"[{config_index}/{total_configs}] "
+                f"LRC={lrc_pct}%, ORC={orc_pct}%, alpha={alpha}"
+            )
 
-    for alpha in alphas:
-        for lrc_pct in lrc_pcts:
-            for orc_pct in orc_pcts:
-                config_index += 1
+        if error is not None:
+            if verbose:
+                print("Preparation failed:", repr(error))
+            for seed in seeds:
+                rows.append({
+                    "method": "LRC→ORC combo",
+                    "algorithm": algorithm,
+                    "seed": seed,
+                    "lrc_pct": lrc_pct,
+                    "orc_pct": orc_pct,
+                    "alpha": alpha,
+                    "iterations": iterations,
+                    "ARI": np.nan,
+                    "NMI": np.nan,
+                    "runtime_sec": np.nan,
+                    "prep_time": np.nan,
+                    "community_time": np.nan,
+                    "n_eval": 0,
+                    "V": 0,
+                    "E": 0,
+                    "removed_lrc": np.nan,
+                    "removed_orc": np.nan,
+                    "status": "failed",
+                    "error": repr(error),
+                })
+            continue
 
-                if verbose:
-                    print(
-                        f"[{config_index}/{total_configs}] "
-                        f"LRC={lrc_pct}%, "
-                        f"ORC={orc_pct}%, alpha={alpha}"
-                    )
-
-                try:
-                    info = prepare_combo_graph(
-                        graph=graph,
-                        lrc_pct=lrc_pct,
-                        orc_pct=orc_pct,
-                        alpha=alpha,
-                        iterations=iterations,
-                        method=method,
-                        weight=weight,
-                    )
-                except Exception as error:
-                    if verbose:
-                        print(
-                            "Preparation failed:",
-                            repr(error)
-                        )
-
-                    for seed in seeds:
-                        rows.append({
-                            "method": "LRC→ORC combo",
-                            "algorithm": algorithm,
-                            "seed": seed,
-                            "lrc_pct": lrc_pct,
-                            "orc_pct": orc_pct,
-                            "alpha": alpha,
-                            "iterations": iterations,
-                            "ARI": np.nan,
-                            "NMI": np.nan,
-                            "runtime_sec": np.nan,
-                            "prep_time": np.nan,
-                            "community_time": np.nan,
-                            "n_eval": 0,
-                            "V": 0,
-                            "E": 0,
-                            "removed_lrc": np.nan,
-                            "removed_orc": np.nan,
-                            "status": "failed",
-                            "error": repr(error),
-                        })
-                    continue
-
-                for seed in seeds:
-                    try:
-                        result = evaluate_prepared_graph(
-                            info=info,
-                            algorithm=algorithm,
-                            seed=seed,
-                            weight=weight,
-                            label_attribute=label_attribute,
-                        )
-
-                        result.update({
-                            "lrc_pct": lrc_pct,
-                            "orc_pct": orc_pct,
-                            "alpha": alpha,
-                            "iterations": iterations,
-                            "status": "ok",
-                            "error": "",
-                        })
-
-                        rows.append(result)
-
-                    except Exception as error:
-                        rows.append({
-                            "method": "LRC→ORC combo",
-                            "algorithm": algorithm,
-                            "seed": seed,
-                            "lrc_pct": lrc_pct,
-                            "orc_pct": orc_pct,
-                            "alpha": alpha,
-                            "iterations": iterations,
-                            "ARI": np.nan,
-                            "NMI": np.nan,
-                            "runtime_sec": np.nan,
-                            "prep_time": info.get(
-                                "prep_time", np.nan
-                            ),
-                            "community_time": np.nan,
-                            "n_eval": 0,
-                            "V": info["graph"].number_of_nodes(),
-                            "E": info["graph"].number_of_edges(),
-                            "removed_lrc": info.get(
-                                "removed_lrc", np.nan
-                            ),
-                            "removed_orc": info.get(
-                                "removed_orc", np.nan
-                            ),
-                            "status": "failed",
-                            "error": repr(error),
-                        })
+        for seed in seeds:
+            try:
+                result = evaluate_prepared_graph(
+                    info=info,
+                    algorithm=algorithm,
+                    seed=seed,
+                    weight=weight,
+                    label_attribute=label_attribute,
+                )
+                result.update({
+                    "lrc_pct": lrc_pct,
+                    "orc_pct": orc_pct,
+                    "alpha": alpha,
+                    "iterations": iterations,
+                    "status": "ok",
+                    "error": "",
+                })
+                rows.append(result)
+            except Exception as error:
+                rows.append({
+                    "method": "LRC→ORC combo",
+                    "algorithm": algorithm,
+                    "seed": seed,
+                    "lrc_pct": lrc_pct,
+                    "orc_pct": orc_pct,
+                    "alpha": alpha,
+                    "iterations": iterations,
+                    "ARI": np.nan,
+                    "NMI": np.nan,
+                    "runtime_sec": np.nan,
+                    "prep_time": info.get("prep_time", np.nan),
+                    "community_time": np.nan,
+                    "n_eval": 0,
+                    "V": info["graph"].number_of_nodes(),
+                    "E": info["graph"].number_of_edges(),
+                    "removed_lrc": info.get("removed_lrc", np.nan),
+                    "removed_orc": info.get("removed_orc", np.nan),
+                    "status": "failed",
+                    "error": repr(error),
+                })
 
     return pd.DataFrame(rows)
 
@@ -1664,8 +1741,20 @@ def run_real_dataset_heatmap(
     dataset_name,
     label_attribute="label_gt",
     orc_iterations=5,
+    lrc_pcts: Optional[Sequence[float]] = None,
+    orc_pcts: Optional[Sequence[float]] = None,
+    seeds: Optional[Sequence[int]] = None,
+    alpha: Optional[float] = None,
+    plot: bool = True,
 ):
-    """Compute joint LRC–ORC sensitivity heatmaps."""
+    """Compute combo heatmaps, reporting full preprocessing time per cell."""
+
+    lrc_values = LRC_HEAT_VALUES if lrc_pcts is None else lrc_pcts
+    orc_values = ORC_HEAT_VALUES if orc_pcts is None else orc_pcts
+    seed_values = LOUVAIN_SEEDS if seeds is None else seeds
+    alpha_value = HEATMAP_ALPHA if alpha is None else alpha
+    if len(lrc_values) == 0 or len(orc_values) == 0 or len(seed_values) == 0:
+        raise ValueError("LRC values, ORC values, and seeds must be non-empty.")
 
     p_in, p_out = estimate_empirical_pin_pout(
         graph,
@@ -1680,74 +1769,53 @@ def run_real_dataset_heatmap(
 
     rows = []
 
-    for lrc_pct in LRC_HEAT_VALUES:
-        for orc_pct in ORC_HEAT_VALUES:
+    preparations = _combo_sweep_preparations(
+        graph, lrc_values, orc_values, (alpha_value,),
+        iterations=orc_iterations, method="Sinkhorn", weight="weight"
+    )
+    for _, lrc_pct, orc_pct, combo_info, error in preparations:
+        print(
+            f"\n{dataset_name} | "
+            f"LRC={lrc_pct}% | ORC={orc_pct}%"
+        )
 
-            print(
-                f"\n{dataset_name} | "
-                f"LRC={lrc_pct}% | ORC={orc_pct}%"
-            )
+        try:
+            if error is not None:
+                raise error
+            prep_runtime = combo_info["prep_time"]
 
-            try:
-                prep_start = time.perf_counter()
-
-                combo_info = prepare_combo_graph(
-                    graph=graph,
-                    lrc_pct=lrc_pct,
-                    orc_pct=orc_pct,
-                    alpha=HEATMAP_ALPHA,
-                    iterations=orc_iterations,
-                    method="Sinkhorn",
+            for seed in seed_values:
+                community_start = time.perf_counter()
+                result = evaluate_prepared_graph(
+                    info=combo_info,
+                    algorithm="louvain",
+                    seed=seed,
                     weight="weight",
+                    label_attribute=label_attribute,
                 )
-
-                prep_runtime = (
-                    time.perf_counter() - prep_start
+                community_runtime = time.perf_counter() - community_start
+                rows.append({
+                    "dataset": dataset_name,
+                    "seed": seed,
+                    "lrc_pct": lrc_pct,
+                    "orc_pct": orc_pct,
+                    "p_in": p_in,
+                    "p_out": p_out,
+                    "ARI": result["ARI"],
+                    "NMI": result["NMI"],
+                    "Prep_time": prep_runtime,
+                    "Community_time": community_runtime,
+                    "Runtime": prep_runtime,
+                    "status": "ok",
+                })
+                print(
+                    f"seed={seed} | "
+                    f"ARI={result['ARI']:.3f} | "
+                    f"NMI={result['NMI']:.3f} | "
+                    f"T={prep_runtime:.2f}s"
                 )
-
-                for seed in LOUVAIN_SEEDS:
-                    community_start = time.perf_counter()
-
-                    result = evaluate_prepared_graph(
-                        info=combo_info,
-                        algorithm="louvain",
-                        seed=seed,
-                        weight="weight",
-                        label_attribute=label_attribute,
-                    )
-
-                    community_runtime = (
-                        time.perf_counter() - community_start
-                    )
-
-                    # Preserve original heatmap runtime definition:
-                    # T measures preprocessing only.
-                    total_runtime = prep_runtime
-
-                    rows.append({
-                        "dataset": dataset_name,
-                        "seed": seed,
-                        "lrc_pct": lrc_pct,
-                        "orc_pct": orc_pct,
-                        "p_in": p_in,
-                        "p_out": p_out,
-                        "ARI": result["ARI"],
-                        "NMI": result["NMI"],
-                        "Prep_time": prep_runtime,
-                        "Community_time": community_runtime,
-                        "Runtime": total_runtime,
-                        "status": "ok",
-                    })
-
-                    print(
-                        f"seed={seed} | "
-                        f"ARI={result['ARI']:.3f} | "
-                        f"NMI={result['NMI']:.3f} | "
-                        f"T={total_runtime:.2f}s"
-                    )
-
-            except Exception as error:
-                print("FAILED:", repr(error))
+        except Exception as error:
+            print("FAILED:", repr(error))
 
     raw_df = pd.DataFrame(rows)
 
@@ -1773,8 +1841,8 @@ def run_real_dataset_heatmap(
                 values=column,
             )
             .reindex(
-                index=LRC_HEAT_VALUES,
-                columns=ORC_HEAT_VALUES,
+                index=lrc_values,
+                columns=orc_values,
             )
         )
 
@@ -1801,18 +1869,18 @@ def run_real_dataset_heatmap(
         )
 
         ax.set_xticks(
-            np.arange(len(ORC_HEAT_VALUES))
+            np.arange(len(orc_values))
         )
         ax.set_xticklabels(
-            [f"{x}%" for x in ORC_HEAT_VALUES],
+            [f"{x}%" for x in orc_values],
             fontsize=12,
         )
 
         ax.set_yticks(
-            np.arange(len(LRC_HEAT_VALUES))
+            np.arange(len(lrc_values))
         )
         ax.set_yticklabels(
-            [f"{x}%" for x in LRC_HEAT_VALUES],
+            [f"{x}%" for x in lrc_values],
             fontsize=12,
         )
 
@@ -1834,8 +1902,8 @@ def run_real_dataset_heatmap(
             fontsize=16,
         )
 
-        for i, lrc_pct in enumerate(LRC_HEAT_VALUES):
-            for j, orc_pct in enumerate(ORC_HEAT_VALUES):
+        for i, lrc_pct in enumerate(lrc_values):
+            for j, orc_pct in enumerate(orc_values):
 
                 metric_value = metric_matrix.loc[
                     lrc_pct, orc_pct
@@ -1872,8 +1940,9 @@ def run_real_dataset_heatmap(
         fig.tight_layout()
         plt.show()
 
-    plot_heatmap(ari_matrix, "ARI")
-    plot_heatmap(nmi_matrix, "NMI")
+    if plot:
+        plot_heatmap(ari_matrix, "ARI")
+        plot_heatmap(nmi_matrix, "NMI")
 
     return raw_df, summary
 
@@ -1992,6 +2061,66 @@ def prepare_pruning_configuration(
     return info
 
 
+def prepare_heatmap_flow(
+    graph, lrc_pct, *, alpha=0.5, iterations=5,
+    method="Sinkhorn", weight="weight", proc=None
+):
+    """Prepare the ORC stage shared by positive thresholds in one heatmap row."""
+    lrc_pct = float(lrc_pct)
+    if not 0 <= lrc_pct <= 100:
+        raise ValueError("Pruning percentages must be in [0, 100].")
+
+    start = time.perf_counter()
+    non_gcc_graph = None
+
+    if lrc_pct == 0:
+        flow_input = graph
+    else:
+        after_lrc, _, _, flow_input, non_gcc_graph = _prepare_lrc_components(
+            graph, lrc_pct
+        )
+        if after_lrc.number_of_nodes() == 0:
+            return {
+                "flow_graph": after_lrc,
+                "non_gcc_graph": None,
+                "empty": True,
+                "prep_time": time.perf_counter() - start,
+            }
+
+    flow_graph = run_orc_flow_gcc(
+        flow_input, alpha=alpha, iterations=iterations,
+        method=method, weight=weight, proc=proc
+    )
+    return {
+        "flow_graph": flow_graph,
+        "non_gcc_graph": non_gcc_graph,
+        "empty": False,
+        "prep_time": time.perf_counter() - start,
+    }
+
+
+def prune_heatmap_flow(stage, orc_pct):
+    """Prune a cached flow without modifying it; include shared preparation time."""
+    orc_pct = float(orc_pct)
+    if not 0 < orc_pct <= 100:
+        raise ValueError("ORC pruning percentage must be in (0, 100].")
+
+    start = time.perf_counter()
+    if stage["empty"]:
+        prepared = stage["flow_graph"].copy()
+    else:
+        prepared, _, _ = prune_by_percentile(
+            stage["flow_graph"], "ricciCurvature", orc_pct
+        )
+        if stage["non_gcc_graph"] is not None:
+            prepared = nx.compose(prepared, stage["non_gcc_graph"])
+
+    return {
+        "graph": prepared,
+        "prep_time": stage["prep_time"] + (time.perf_counter() - start),
+    }
+
+
 def _shared_eval(
     graph, reference_graph, algorithm, seed,
     label_attribute="label_gt", weight="weight"
@@ -2053,21 +2182,41 @@ def run_shared_pruning_heatmap(
     preserve_nodes=True,
     verbose=True
 ):
-    """Heatmap runtime includes preprocessing only."""
+    """Heatmap runtime includes full preprocessing only, even when flow is reused."""
 
     rows = []
 
     for lrc_pct in lrc_values:
+        flow_stage = None
+        flow_error = None
         for orc_pct in orc_values:
 
             try:
-                info = prepare_pruning_configuration(
-                    graph, lrc_pct, orc_pct,
-                    alpha=alpha,
-                    iterations=iterations,
-                    weight=weight,
-                    preserve_nodes=preserve_nodes
-                )
+                lrc_value, orc_value = float(lrc_pct), float(orc_pct)
+                if not (0 <= lrc_value <= 100 and 0 <= orc_value <= 100):
+                    raise ValueError("Pruning percentages must be in [0, 100].")
+
+                if orc_value == 0:
+                    info = prepare_pruning_configuration(
+                        graph, lrc_value, orc_value,
+                        alpha=alpha, iterations=iterations, weight=weight,
+                        preserve_nodes=preserve_nodes
+                    )
+                else:
+                    if flow_error is not None:
+                        raise flow_error
+                    if flow_stage is None:
+                        try:
+                            flow_stage = prepare_heatmap_flow(
+                                graph, lrc_value, alpha=alpha,
+                                iterations=iterations, weight=weight
+                            )
+                        except Exception as exc:
+                            flow_error = exc
+                            raise
+                    info = prune_heatmap_flow(flow_stage, orc_value)
+                    if preserve_nodes:
+                        info["graph"] = restore_reference_nodes(info["graph"], graph)
 
                 for seed in seeds:
                     ari, nmi, cluster_time, n_eval = _shared_eval(
@@ -2843,6 +2992,8 @@ def save_shared_baseline_outputs(
 __all__.extend([
     "restore_reference_nodes",
     "prepare_pruning_configuration",
+    "prepare_heatmap_flow",
+    "prune_heatmap_flow",
     "run_shared_pruning_heatmap",
     "plot_shared_pruning_heatmap",
     "prune_exact_edge_budget",
