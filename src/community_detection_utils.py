@@ -3013,168 +3013,12 @@ def plot_shared_baseline_figures(
     dataset_name,
     output_dir=None,
     show=True,
-    annotate_methods=(
-        "Original",
-        "LRC_only",
-        "ORC_RF_only",
-        "Hybrid_LRC_ORC_RF",
-        "Random_ORC_RF",
-    ),
-):
-    """Plot baseline accuracy and runtime without CSV/LaTeX."""
-
-    if summary.empty:
-        raise ValueError("Baseline summary is empty.")
-
-    required = {
-        "Method", "Algorithm", "ARI_mean", "Time_mean",
-        "PrepTime", "ClusterTime_mean",
-    }
-
-    missing = required - set(summary.columns)
-
-    if missing:
-        raise KeyError(
-            f"Missing baseline columns: {sorted(missing)}"
-        )
-
-    output_path = (
-        Path(output_dir)
-        if output_dir is not None
-        else None
-    )
-
-    if output_path is not None:
-        output_path.mkdir(parents=True, exist_ok=True)
-
-    # --------------------------------------------------------
-    # Accuracy versus total runtime
-    # --------------------------------------------------------
-
-    fig, axes = plt.subplots(
-        1, 2, figsize=(14, 6), sharey=True
-    )
-
-    for ax, algorithm in zip(
-        axes, ("Louvain", "Leiden")
-    ):
-        subset = summary.loc[
-            summary["Algorithm"] == algorithm
-        ]
-
-        for _, result in subset.iterrows():
-            is_hybrid = (
-                result["Method"] == "Hybrid_LRC_ORC_RF"
-            )
-
-            ax.scatter(
-                result["Time_mean"],
-                result["ARI_mean"],
-                marker="*" if is_hybrid else "o",
-                s=125 if is_hybrid else 40,
-                alpha=0.9,
-            )
-
-            if result["Method"] in annotate_methods:
-                ax.annotate(
-                    result["Method"],
-                    (
-                        result["Time_mean"],
-                        result["ARI_mean"]
-                    ),
-                    xytext=(5, 5),
-                    textcoords="offset points",
-                    fontsize=8,
-                )
-
-        if (
-            not subset.empty
-            and (subset["Time_mean"] > 0).all()
-        ):
-            ax.set_xscale("log")
-
-        ax.set_title(f"{dataset_name} — {algorithm}")
-        ax.set_xlabel("Mean total runtime (seconds)")
-        ax.grid(alpha=0.25)
-
-    axes[0].set_ylabel("Mean ARI")
-    fig.tight_layout()
-
-    if output_path is not None:
-        fig.savefig(
-            output_path / "accuracy_vs_runtime.png",
-            dpi=300,
-            bbox_inches="tight"
-        )
-
-    if show:
-        from IPython.display import display
-        display(fig)
-
-    plt.close(fig)
-
-    # --------------------------------------------------------
-    # Preparation versus clustering runtime
-    # --------------------------------------------------------
-
-    fig, axes = plt.subplots(1, 2, figsize=(15, 9))
-
-    for ax, algorithm in zip(
-        axes, ("Louvain", "Leiden")
-    ):
-        subset = summary.loc[
-            summary["Algorithm"] == algorithm
-        ].sort_values("Time_mean")
-
-        positions = np.arange(len(subset))
-
-        ax.barh(
-            positions,
-            subset["PrepTime"],
-            label="Preparation"
-        )
-
-        ax.barh(
-            positions,
-            subset["ClusterTime_mean"],
-            left=subset["PrepTime"],
-            label="Clustering"
-        )
-
-        ax.set_yticks(positions)
-        ax.set_yticklabels(
-            subset["Method"], fontsize=8
-        )
-
-        ax.set_title(f"{dataset_name} — {algorithm}")
-        ax.set_xlabel("Mean total runtime (seconds)")
-        ax.grid(axis="x", alpha=0.25)
-        ax.legend(loc="lower right")
-
-    fig.tight_layout()
-
-    if output_path is not None:
-        fig.savefig(
-            output_path / "runtime_breakdown.png",
-            dpi=300,
-            bbox_inches="tight"
-        )
-
-    if show:
-        from IPython.display import display
-        display(fig)
-
-    plt.close(fig)
-
-
-__all__.append("plot_shared_baseline_figures")
-
-# ============================================================
-# SHARED BASELINE FIGURES — AMAZON / DBLP / OTHER DATASETS
-# ============================================================
-
-def plot_shared_baseline_figures(
-    summary, *, dataset_name, output_dir=None, show=True
+    show_point_labels=True,
+    use_shared_legend=True,
+    spread_labels=True,
+    label_fontsize=8,
+    x_close_tol=0.08,
+    y_close_tol=0.004,
 ):
     """Display and optionally save baseline figures; no CSV or LaTeX."""
     from pathlib import Path
@@ -3196,48 +3040,231 @@ def plot_shared_baseline_figures(
         output_path.mkdir(parents=True, exist_ok=True)
 
     algorithms = ("Louvain", "Leiden")
-    highlight = {
-        "Original", "LRC_only", "ORC_RF_only",
-        "Hybrid_LRC_ORC_RF", "Random_ORC_RF",
-    }
+    
+    def _label_offsets_for_points(part, xcol="Time_mean", ycol="ARI_mean",
+                                  x_tol=0.08, y_tol=0.004):
+        """
+        Create staggered text offsets for points that are close together.
+        x distance is measured on log10 scale because runtime axis is log-scaled.
+        """
+        if part.empty:
+            return {}
 
+        work = part.copy().reset_index(drop=True)
+
+        # Avoid log10 problems
+        safe_x = np.maximum(work[xcol].astype(float).to_numpy(), 1e-12)
+        xlog = np.log10(safe_x)
+        yval = work[ycol].astype(float).to_numpy()
+
+        # Predefined staggered offsets (in display points)
+        offset_cycle = [
+            (8, 6),
+            (8, 18),
+            (8, -8),
+            (8, 30),
+            (-55, 6),
+            (-55, 18),
+            (-55, -8),
+            (-55, 30),
+            (16, 42),
+            (-65, 42),
+        ]
+
+        used = np.zeros(len(work), dtype=bool)
+        offsets = {}
+
+        for i in range(len(work)):
+            if used[i]:
+                continue
+
+            cluster = [i]
+            used[i] = True
+
+            for j in range(i + 1, len(work)):
+                if used[j]:
+                    continue
+
+                if (
+                    abs(xlog[j] - xlog[i]) <= x_tol
+                    and abs(yval[j] - yval[i]) <= y_tol
+                ):
+                    cluster.append(j)
+                    used[j] = True
+
+            # Sort cluster by y to keep placement stable
+            cluster = sorted(cluster, key=lambda k: yval[k])
+
+            for rank, idx in enumerate(cluster):
+                offsets[idx] = offset_cycle[rank % len(offset_cycle)]
+
+        return offsets
     # --------------------------------------------------------
     # Figure 1: Accuracy versus total runtime
     # --------------------------------------------------------
 
-    fig, axes = plt.subplots(1, 2, figsize=(15, 6), sharey=True)
+    from matplotlib.lines import Line2D
+
+    fig, axes = plt.subplots(
+        1, 2, figsize=(17, 8), sharey=True
+    )
+
+    method_order = [
+        "Original",
+        "LRC_only",
+        "ORC_RF_only",
+        "Hybrid_LRC_ORC_RF",
+        "Random_only_matched",
+        "Jaccard_only_matched",
+        "Triangle_only_matched",
+        "Forman_only_matched",
+        "LRC_only_matched",
+        "ORC_RF_only_matched",
+        "Random_ORC_RF",
+        "Jaccard_ORC_RF",
+        "Forman_ORC_RF",
+        "Hybrid_without_flow",
+        "Hybrid_unit_weights",
+    ]
+
+    colors = plt.get_cmap("tab20").colors
+
+    markers = [
+        "o", "s", "^", "*", "D",
+        "v", "P", "X", "<", ">",
+        "h", "p", "8", "d", "H",
+    ]
+
+    styles = {
+        method: {
+            "color": colors[i % len(colors)],
+            "marker": markers[i % len(markers)],
+        }
+        for i, method in enumerate(method_order)
+    }
+
+    available_methods = set(summary["Method"])
+    unknown_methods = available_methods - set(method_order)
+
+    if unknown_methods:
+        raise ValueError(
+            f"Unknown method names: {sorted(unknown_methods)}"
+        )
 
     for ax, algorithm in zip(axes, algorithms):
-        part = summary[summary["Algorithm"] == algorithm]
 
+        part = (
+            summary[summary["Algorithm"] == algorithm]
+            .copy()
+            .reset_index(drop=True)
+        )
+
+        # Plot points
         for _, row in part.iterrows():
-            hybrid = row["Method"] == "Hybrid_LRC_ORC_RF"
+            method = row["Method"]
+            hybrid = method == "Hybrid_LRC_ORC_RF"
 
             ax.scatter(
                 row["Time_mean"],
                 row["ARI_mean"],
-                s=140 if hybrid else 45,
-                marker="*" if hybrid else "o",
+                color=styles[method]["color"],
+                marker=styles[method]["marker"],
+                s=220 if hybrid else 90,
+                edgecolors="black",
+                linewidths=0.6,
+                alpha=0.95,
+                zorder=5 if hybrid else 3,
             )
 
-            if row["Method"] in highlight:
+        # Spread labels for nearby points
+        if show_point_labels:
+            if spread_labels:
+                label_offsets = _label_offsets_for_points(
+                    part,
+                    xcol="Time_mean",
+                    ycol="ARI_mean",
+                    x_tol=x_close_tol,
+                    y_tol=y_close_tol,
+                )
+            else:
+                label_offsets = {
+                    i: (8, 6) for i in range(len(part))
+                }
+
+            for i, row in part.iterrows():
+                dx, dy = label_offsets[i]
+
                 ax.annotate(
                     row["Method"],
                     (row["Time_mean"], row["ARI_mean"]),
-                    xytext=(5, 5),
+                    xytext=(dx, dy),
                     textcoords="offset points",
-                    fontsize=8,
+                    fontsize=label_fontsize,
+                    ha="left" if dx >= 0 else "right",
+                    va="center",
+                    bbox=dict(
+                        boxstyle="round,pad=0.2",
+                        fc="white",
+                        ec="none",
+                        alpha=0.75,
+                    ),
+                    arrowprops=dict(
+                        arrowstyle="-",
+                        color="gray",
+                        lw=0.6,
+                        alpha=0.7,
+                        shrinkA=0,
+                        shrinkB=0,
+                    ),
+                    zorder=10,
                 )
 
         if not part.empty and (part["Time_mean"] > 0).all():
             ax.set_xscale("log")
 
-        ax.set_title(f"{dataset_name} — {algorithm}")
-        ax.set_xlabel("Mean total runtime (seconds)")
-        ax.grid(alpha=0.25)
+        ax.set_title(
+            f"{dataset_name} — {algorithm}",
+            fontsize=14,
+        )
+        ax.set_xlabel(
+            "Mean total runtime (seconds)",
+            fontsize=12,
+        )
+        ax.grid(alpha=0.20)
+        ax.margins(x=0.15, y=0.15)
 
-    axes[0].set_ylabel("Mean ARI")
-    fig.tight_layout()
+    axes[0].set_ylabel("Mean ARI", fontsize=12)
+
+    if use_shared_legend:
+        handles = [
+            Line2D(
+                [0], [0],
+                marker=styles[method]["marker"],
+                color="none",
+                markerfacecolor=styles[method]["color"],
+                markeredgecolor="black",
+                markersize=9,
+                linestyle="none",
+                label=method,
+            )
+            for method in method_order
+            if method in available_methods
+        ]
+
+        fig.legend(
+            handles=handles,
+            loc="lower center",
+            bbox_to_anchor=(0.5, 0.02),
+            ncol=3,
+            fontsize=10,
+            frameon=False,
+            columnspacing=1.8,
+            labelspacing=0.8,
+        )
+
+        fig.tight_layout(rect=[0, 0.22, 1, 1])
+    else:
+        fig.tight_layout()
 
     if output_path is not None:
         fig.savefig(
@@ -3251,7 +3278,6 @@ def plot_shared_baseline_figures(
         display(fig)
 
     plt.close(fig)
-
     # --------------------------------------------------------
     # Figure 2: Preparation versus clustering runtime
     # --------------------------------------------------------
